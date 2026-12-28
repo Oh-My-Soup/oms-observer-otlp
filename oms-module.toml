@@ -1,0 +1,28 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/observer-otlp"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Pure-Rust OpenTelemetry OTLP/HTTP protobuf trajectory observer with GenAI semantic conventions, mandatory pre-egress redaction, DNS-pinned brokered HTTP transport, bounded non-blocking queue with atomic drop counters, and a hard 750ms shutdown flush deadline"
+
+[[interfaces]]
+slot = "memory"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "trajectory_observer",
+    "otlp_http_protobuf",
+    "genai_semconv",
+    "pre_egress_redaction",
+    "dns_pinned_broker_transport",
+    "bounded_queue_loss_accounting",
+]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://otlp.local"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
