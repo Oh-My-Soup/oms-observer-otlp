@@ -883,3 +883,345 @@ async fn observe_non_blocking_reports_overflow_and_log_filter_accurately_when_me
     );
     let _ = filtered_observer.shutdown().await;
 }
+
+fn contains_byte_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn count_byte_subslice(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+    {
+        count += 1;
+        pos += rel + needle.len();
+    }
+    count
+}
+
+#[test]
+fn redact_bytes_scrubs_embedded_ascii_secrets_while_preserving_unrelated_invalid_utf8_bytes_verbatim()
+ {
+    let custom_ascii = b"custom-binary-secret-9988";
+    let custom_raw: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+    let redactor = OtlpRedactor::with_secrets([custom_ascii.as_slice(), custom_raw]).unwrap();
+
+    let openai_key = b"sk-proj-abcdef1234567890ABCDEF";
+    let bearer_tok = b"tok~12345678~secretTail";
+    let jwt = b"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    let pem_block =
+        b"-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0\n-----END RSA PRIVATE KEY-----";
+    let url_pass = b"p@ssword99";
+    let api_val = b"super_secret_val_99";
+
+    // Mix single high bytes, overlong UTF-8, truncated 2/3/4-byte sequences, UTF-16 surrogates,
+    // genuine UTF-8 U+FFFD (`\xEF\xBF\xBD`), NUL bytes, and valid multi-byte UTF-8 around secrets.
+    let seg_prefix: &[u8] = &[0xFF, 0xFE, 0x80, 0x00, 0xEF, 0xBF, 0xBD];
+    let seg_between_1: &[u8] = &[0xC0, 0xAF, 0xC2, b' ', 0xC3, 0xA9, b' '];
+    let seg_between_2: &[u8] = &[0xE2, 0x82, 0xED, 0xA0, 0x80];
+    let seg_between_3: &[u8] = &[0xF0, 0x9F, 0x98, 0x00, 0xF0, 0x9F, 0x94, 0x91, b' '];
+    let seg_between_4: &[u8] = &[0xF4, 0x8F, 0xBF, 0x81];
+    let seg_between_5: &[u8] = &[0xFE, 0x00, 0xFF];
+    let seg_between_6: &[u8] = &[0x80, 0xBF, 0xE0, 0x80];
+    let seg_suffix: &[u8] = &[0xED, 0xBF, 0xBF, 0xEF, 0xBF, 0xBD, 0xFF, 0x80];
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(seg_prefix);
+    payload.extend_from_slice(openai_key);
+    payload.extend_from_slice(seg_between_1);
+    payload.extend_from_slice(b"Bearer ");
+    payload.extend_from_slice(bearer_tok);
+    payload.extend_from_slice(seg_between_2);
+    payload.extend_from_slice(jwt);
+    payload.extend_from_slice(seg_between_3);
+    payload.extend_from_slice(b"https://svc:");
+    payload.extend_from_slice(url_pass);
+    payload.extend_from_slice(b"@internal.example/v1");
+    payload.extend_from_slice(seg_between_4);
+    payload.extend_from_slice(b"api_key=");
+    payload.extend_from_slice(api_val);
+    payload.extend_from_slice(seg_between_5);
+    payload.extend_from_slice(pem_block);
+    payload.extend_from_slice(seg_between_6);
+    payload.extend_from_slice(custom_ascii);
+    payload.extend_from_slice(&[0xFF, 0x81]);
+    payload.extend_from_slice(custom_raw);
+    payload.extend_from_slice(seg_suffix);
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(seg_prefix);
+    expected.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected.extend_from_slice(seg_between_1);
+    expected.extend_from_slice(b"Bearer ");
+    expected.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected.extend_from_slice(seg_between_2);
+    expected.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected.extend_from_slice(seg_between_3);
+    expected.extend_from_slice(b"https://");
+    expected.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected.extend_from_slice(b"@internal.example/v1");
+    expected.extend_from_slice(seg_between_4);
+    expected.extend_from_slice(b"api_key=");
+    expected.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected.extend_from_slice(seg_between_5);
+    expected.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected.extend_from_slice(seg_between_6);
+    expected.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected.extend_from_slice(&[0xFF, 0x81]);
+    expected.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected.extend_from_slice(seg_suffix);
+
+    let out = redactor.redact_bytes(&payload).unwrap();
+    assert_eq!(out.value, expected);
+    assert!(out.redactions_applied >= 7);
+
+    // Zero raw secret byte subsequences may survive in the scrubbed binary buffer.
+    for forbidden in [
+        openai_key.as_slice(),
+        bearer_tok.as_slice(),
+        jwt.as_slice(),
+        url_pass.as_slice(),
+        api_val.as_slice(),
+        b"MIIEvQIBADANBgkqhkiG9w0".as_slice(),
+        custom_ascii.as_slice(),
+        custom_raw,
+    ] {
+        assert!(
+            !contains_byte_subslice(&out.value, forbidden),
+            "scrubbed binary buffer leaked forbidden secret bytes `{forbidden:?}`"
+        );
+    }
+
+    // Only the two original literal U+FFFD (`\xEF\xBF\xBD`) sequences may appear — no invalid byte
+    // was rewritten into UTF-8 replacement characters.
+    let utf8_replacement = "\u{FFFD}".as_bytes();
+    assert_eq!(count_byte_subslice(&payload, utf8_replacement), 2);
+    assert_eq!(count_byte_subslice(&out.value, utf8_replacement), 2);
+
+    // Redaction must be idempotent on the scrubbed binary buffer.
+    let second_pass = redactor.redact_bytes(&out.value).unwrap();
+    assert_eq!(second_pass.value, expected);
+    assert_eq!(second_pass.redactions_applied, 0);
+}
+
+#[test]
+fn redact_bytes_handles_invalid_utf8_inside_secrets_unterminated_oversized_pem_and_multipass() {
+    let redactor = OtlpRedactor::new();
+
+    // 1. Clean binary payload without any secrets passes through verbatim with zero redactions.
+    let clean_binary: &[u8] = &[
+        0x00, 0xFF, 0xFE, 0x80, 0xC0, 0xAF, 0xED, 0xA0, 0x80, 0xF0, 0x9F,
+    ];
+    let clean_out = redactor.redact_bytes(clean_binary).unwrap();
+    assert_eq!(clean_out.value, clean_binary);
+    assert_eq!(clean_out.redactions_applied, 0);
+
+    // 2. Invalid UTF-8 bytes INSIDE URL userinfo and quoted assignment values still scrub cleanly
+    //    while preserving unrelated invalid UTF-8 bytes outside the secret verbatim.
+    let inside_url: &[u8] = b"\xff\xfehttps://svc:s3c\xfdr3t@host.example/v1\x80\x81";
+    let inside_url_out = redactor.redact_bytes(inside_url).unwrap();
+    assert_eq!(
+        inside_url_out.value,
+        b"\xff\xfehttps://[REDACTED]@host.example/v1\x80\x81"
+    );
+    assert!(inside_url_out.redactions_applied >= 1);
+
+    let inside_quoted: &[u8] = b"\xff\x80password=\"sec\xfdret123\"\xc0\xaf";
+    let inside_quoted_out = redactor.redact_bytes(inside_quoted).unwrap();
+    assert_eq!(
+        inside_quoted_out.value,
+        b"\xff\x80password=\"[REDACTED]\"\xc0\xaf"
+    );
+
+    // 3. Unterminated PEM private key followed by invalid UTF-8 fails closed from BEGIN to EOF,
+    //    preserving preceding unrelated invalid UTF-8 bytes verbatim.
+    let unterminated_pem: &[u8] =
+        b"\xff\xfe\x80-----BEGIN EC PRIVATE KEY-----\nRAW_KEY_DATA\xc0\xaf\xff";
+    let unterminated_out = redactor.redact_bytes(unterminated_pem).unwrap();
+    assert_eq!(unterminated_out.value, b"\xff\xfe\x80[REDACTED]");
+    assert!(!contains_byte_subslice(
+        &unterminated_out.value,
+        b"RAW_KEY_DATA"
+    ));
+
+    // 4. Oversized (> 4096 byte) PEM private key block surrounded by invalid UTF-8 bytes chunks
+    //    and scrubs cleanly without corrupting surrounding binary bytes.
+    let mut oversized_pem = vec![0xFF, 0xFE, 0xE2, 0x82];
+    oversized_pem.extend_from_slice(b"-----BEGIN PRIVATE KEY-----\n");
+    oversized_pem.extend(std::iter::repeat_n(b'A', 5_000));
+    oversized_pem.extend_from_slice(b"\n-----END PRIVATE KEY-----");
+    oversized_pem.extend_from_slice(&[0x80, 0xC0, 0xAF, 0xFE]);
+
+    let oversized_out = redactor.redact_bytes(&oversized_pem).unwrap();
+    let mut expected_oversized = vec![0xFF, 0xFE, 0xE2, 0x82];
+    expected_oversized.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected_oversized.extend_from_slice(&[0x80, 0xC0, 0xAF, 0xFE]);
+    assert_eq!(oversized_out.value, expected_oversized);
+
+    // 5. More than MAX_REDACTION_RULES (256) distinct secrets interleaved with invalid UTF-8 bytes
+    //    scrub completely across multiple kernel passes with zero invalid-byte corruption.
+    let mut multipass_input = Vec::new();
+    let mut multipass_expected = Vec::new();
+    let sep: &[u8] = &[0xFF, 0xE2, 0x82, 0x80];
+    for idx in 0_usize..270 {
+        multipass_input.extend_from_slice(sep);
+        multipass_expected.extend_from_slice(sep);
+        let token = format!("sk-proj-secret{idx:04}abcdefgh");
+        multipass_input.extend_from_slice(token.as_bytes());
+        multipass_expected.extend_from_slice(REDACTED_MARKER.as_bytes());
+    }
+    multipass_input.extend_from_slice(&[0xC0, 0xAF, 0xFE]);
+    multipass_expected.extend_from_slice(&[0xC0, 0xAF, 0xFE]);
+
+    let multipass_out = redactor.redact_bytes(&multipass_input).unwrap();
+    assert_eq!(multipass_out.value, multipass_expected);
+    assert_eq!(multipass_out.redactions_applied, 270);
+    assert!(!contains_byte_subslice(&multipass_out.value, b"sk-proj-"));
+}
+
+#[test]
+fn protobuf_bytes_value_wire_roundtrip_scrubs_secrets_and_preserves_invalid_utf8_bytes_verbatim() {
+    let glpat = b"glpat-abcdefghijklmnop";
+    let gcp_key = b"AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe";
+    let custom_secret = b"tenant-wire-secret-776655";
+
+    let redactor = OtlpRedactor::with_secrets([custom_secret.as_slice()]).unwrap();
+    let encoder = OtlpProtobufEncoder::new(redactor, 2 * 1024 * 1024);
+
+    let mut mixed_bytes = Vec::new();
+    mixed_bytes.extend_from_slice(&[0xFF, 0xFE, 0x80, 0x00]);
+    mixed_bytes.extend_from_slice(glpat);
+    mixed_bytes.extend_from_slice(&[0xC0, 0xAF, 0xE2, 0x82]);
+    mixed_bytes.extend_from_slice(gcp_key);
+    mixed_bytes.extend_from_slice(&[0xED, 0xA0, 0x80]);
+    mixed_bytes.extend_from_slice(custom_secret);
+    mixed_bytes.extend_from_slice(&[0xF0, 0x9F, 0x98, 0xFE, 0x81]);
+
+    let mut expected_bytes = Vec::new();
+    expected_bytes.extend_from_slice(&[0xFF, 0xFE, 0x80, 0x00]);
+    expected_bytes.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected_bytes.extend_from_slice(&[0xC0, 0xAF, 0xE2, 0x82]);
+    expected_bytes.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected_bytes.extend_from_slice(&[0xED, 0xA0, 0x80]);
+    expected_bytes.extend_from_slice(REDACTED_MARKER.as_bytes());
+    expected_bytes.extend_from_slice(&[0xF0, 0x9F, 0x98, 0xFE, 0x81]);
+
+    let clean_bytes: Vec<u8> = vec![0x00, 0xFF, 0xFE, 0xC0, 0xAF, 0x80, 0xED, 0xA0, 0x80];
+
+    let span = GenAiSpanBuilder::for_operation(
+        GenAiOperation::Chat,
+        derive_trace_id(SessionId::new(91)),
+        derive_span_id(SessionId::new(91), 1, "wire-bytes"),
+    )
+    .with_attribute(OtlpKeyValue {
+        key: "payload.mixed_binary".to_owned(),
+        value: OtlpAnyValue::Bytes(mixed_bytes.clone()),
+    })
+    .with_attribute(OtlpKeyValue {
+        key: "payload.clean_binary".to_owned(),
+        value: OtlpAnyValue::Bytes(clean_bytes.clone()),
+    })
+    // Sensitive attribute keys with binary values must still fail closed.
+    .with_attribute(OtlpKeyValue {
+        key: "authorization".to_owned(),
+        value: OtlpAnyValue::Bytes(vec![0xFF, b'o', b'p', b'a', b'q', b'u', b'e', 0xFE]),
+    })
+    .build();
+
+    let trace_req = ExportTraceRequest {
+        resource_spans: vec![OtlpResourceSpans {
+            resource: OtlpResource::default(),
+            scope_spans: vec![OtlpScopeSpans {
+                scope: OtlpInstrumentationScope::default(),
+                spans: vec![span],
+            }],
+        }],
+    };
+
+    let encoded_trace = encoder.encode_traces_with_stats(&trace_req).unwrap();
+    assert!(encoded_trace.redactions_applied >= 4);
+    for forbidden in [
+        glpat.as_slice(),
+        gcp_key.as_slice(),
+        custom_secret.as_slice(),
+        b"opaque".as_slice(),
+    ] {
+        assert!(
+            !contains_byte_subslice(&encoded_trace.bytes, forbidden),
+            "trace protobuf wire bytes leaked forbidden secret `{forbidden:?}`"
+        );
+    }
+
+    let decoded_trace = decode_export_trace_request(&encoded_trace.bytes).unwrap();
+    let decoded_span = &decoded_trace.resource_spans[0].scope_spans[0].spans[0];
+    let mixed_attr = decoded_span
+        .attributes
+        .iter()
+        .find(|kv| kv.key == "payload.mixed_binary")
+        .unwrap();
+    assert_eq!(
+        mixed_attr.value,
+        OtlpAnyValue::Bytes(expected_bytes.clone())
+    );
+
+    let clean_attr = decoded_span
+        .attributes
+        .iter()
+        .find(|kv| kv.key == "payload.clean_binary")
+        .unwrap();
+    assert_eq!(clean_attr.value, OtlpAnyValue::Bytes(clean_bytes));
+
+    let auth_attr = decoded_span
+        .attributes
+        .iter()
+        .find(|kv| kv.key == "authorization")
+        .unwrap();
+    assert_eq!(
+        auth_attr.value,
+        OtlpAnyValue::String(REDACTED_MARKER.to_owned())
+    );
+
+    // Also verify OTLP log record binary body round-trip preserves exact invalid UTF-8 bytes.
+    let log_req = ExportLogsRequest {
+        resource_logs: vec![OtlpResourceLogs {
+            resource: OtlpResource::default(),
+            scope_logs: vec![OtlpScopeLogs {
+                scope: OtlpInstrumentationScope::default(),
+                log_records: vec![OtlpLogRecord {
+                    time_unix_nano: 1_000,
+                    observed_time_unix_nano: 2_000,
+                    severity_number: OtlpSeverityNumber::Info,
+                    severity_text: Some("INFO".to_owned()),
+                    body: Some(OtlpAnyValue::Bytes(mixed_bytes)),
+                    attributes: Vec::new(),
+                    dropped_attributes_count: 0,
+                    flags: 1,
+                    trace_id: None,
+                    span_id: None,
+                    event_name: Some("oms.binary_payload".to_owned()),
+                }],
+            }],
+        }],
+    };
+    let encoded_logs = encoder.encode_logs(&log_req).unwrap();
+    for forbidden in [
+        glpat.as_slice(),
+        gcp_key.as_slice(),
+        custom_secret.as_slice(),
+    ] {
+        assert!(!contains_byte_subslice(&encoded_logs, forbidden));
+    }
+    let decoded_logs = decode_export_logs_request(&encoded_logs).unwrap();
+    assert_eq!(
+        decoded_logs.resource_logs[0].scope_logs[0].log_records[0].body,
+        Some(OtlpAnyValue::Bytes(expected_bytes))
+    );
+}

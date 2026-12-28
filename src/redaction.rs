@@ -14,6 +14,7 @@
 //!   `github_pat_`, `glpat-`, `AIza`, `AKIA`, `ASIA`, `xoxb-`, `xai-`, `gsk_`, `hf_`, etc.).
 //! - Arbitrary RFC 3986 URL userinfo credentials (`scheme://user:pass@host`, `scheme://token@host`).
 
+mod lossy;
 mod patterns;
 
 use std::fmt;
@@ -21,7 +22,9 @@ use std::fmt;
 use oms_redaction_kernel::{LiteralRule, RedactionKernelError, redact_multi_whole_exec};
 use zeroize::Zeroizing;
 
-use self::patterns::{extract_builtin_rules_str, match_sensitive_key_suffix};
+use self::patterns::{
+    extract_builtin_rules_bytes, extract_builtin_rules_str, match_sensitive_key_suffix,
+};
 use crate::error::OtlpError;
 
 /// Canonical sentinel written whenever sensitive material is scrubbed.
@@ -165,8 +168,14 @@ impl OtlpRedactor {
         for _pass in 0..MAX_BUILTIN_REDACTION_PASSES {
             let scan = extract_builtin_rules_str(&current, MAX_REDACTION_RULES)?;
             if scan.rules.is_empty() {
-                completed = true;
-                break;
+                if !scan.more_detected {
+                    completed = true;
+                    break;
+                }
+                return Err(OtlpError::RedactionFailed(
+                    "built-in redaction detected secrets but produced no executable rules"
+                        .to_owned(),
+                ));
             }
             let next_bytes = redact_multi_whole_exec(&scan.rules, current.as_bytes())
                 .map_err(map_kernel_error)?;
@@ -205,7 +214,8 @@ impl OtlpRedactor {
     }
 
     /// Scrub raw byte payloads (e.g. `AnyValue::Bytes` or HTTP error bodies) through
-    /// `oms-redaction-kernel`.
+    /// `oms-redaction-kernel`, preserving all unrelated raw bytes (including invalid UTF-8
+    /// sequences) verbatim while scrubbing explicit and built-in secrets in bounded passes.
     pub fn redact_bytes(&self, input: &[u8]) -> Result<RedactionOutput<Vec<u8>>, OtlpError> {
         if input.is_empty() {
             return Ok(RedactionOutput {
@@ -215,36 +225,57 @@ impl OtlpRedactor {
         }
 
         let explicit = self.compiled_explicit_rules();
-        let after_explicit = if explicit.is_empty() {
+        let mut current = if explicit.is_empty() {
             input.to_vec()
         } else {
             redact_multi_whole_exec(&explicit, input).map_err(map_kernel_error)?
         };
-        let explicit_hit = usize::from(after_explicit.as_slice() != input);
+        let mut redactions_applied = usize::from(current.as_slice() != input);
 
-        // If valid UTF-8, run full UTF-8 pattern scrubbing directly; otherwise scrub lossily so
-        // binary buffers containing embedded ASCII secrets cannot smuggle credentials out.
-        if let Ok(utf8_text) = std::str::from_utf8(&after_explicit) {
-            let text_out = self.redact_str(utf8_text)?;
-            Ok(RedactionOutput {
-                value: text_out.value.into_bytes(),
-                redactions_applied: explicit_hit.saturating_add(text_out.redactions_applied),
-            })
-        } else {
-            let lossy = String::from_utf8_lossy(&after_explicit);
-            let scan = extract_builtin_rules_str(&lossy, MAX_REDACTION_RULES)?;
-            if scan.rules.is_empty() && !scan.more_detected {
-                return Ok(RedactionOutput {
-                    value: after_explicit,
-                    redactions_applied: explicit_hit,
-                });
+        // Detect built-in secret spans via a UTF-8 or lossy view, map spans back to exact slices
+        // of `current`, and execute every replacement directly on raw bytes through
+        // `oms-redaction-kernel` so unrelated invalid UTF-8 bytes are never corrupted to U+FFFD.
+        let mut completed = false;
+        for _pass in 0..MAX_BUILTIN_REDACTION_PASSES {
+            let scan = extract_builtin_rules_bytes(&current, MAX_REDACTION_RULES)?;
+            if scan.rules.is_empty() {
+                if !scan.more_detected {
+                    completed = true;
+                    break;
+                }
+                return Err(OtlpError::RedactionFailed(
+                    "built-in redaction detected secrets but produced no executable rules"
+                        .to_owned(),
+                ));
             }
-            let text_out = self.redact_str(&lossy)?;
-            Ok(RedactionOutput {
-                value: text_out.value.into_bytes(),
-                redactions_applied: explicit_hit.saturating_add(text_out.redactions_applied),
-            })
+            let next = redact_multi_whole_exec(&scan.rules, &current).map_err(map_kernel_error)?;
+            if next == current {
+                return Err(OtlpError::RedactionFailed(
+                    "built-in redaction pass made no progress while secrets were detected"
+                        .to_owned(),
+                ));
+            }
+            redactions_applied = redactions_applied.saturating_add(scan.rules.len());
+            current = next;
+            if !scan.more_detected {
+                completed = true;
+                break;
+            }
         }
+
+        if !completed {
+            let residual = extract_builtin_rules_bytes(&current, 1)?;
+            if !residual.rules.is_empty() || residual.more_detected {
+                return Err(OtlpError::RedactionFailed(format!(
+                    "payload exceeded maximum of {MAX_BUILTIN_REDACTION_PASSES} redaction passes with unscrubbed secrets remaining"
+                )));
+            }
+        }
+
+        Ok(RedactionOutput {
+            value: current,
+            redactions_applied,
+        })
     }
 
     fn compiled_explicit_rules(&self) -> Vec<LiteralRule> {

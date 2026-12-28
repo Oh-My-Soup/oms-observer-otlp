@@ -15,7 +15,10 @@ use oms_redaction_kernel::LiteralRule;
 
 use crate::{
     error::OtlpError,
-    redaction::{MAX_CHUNKED_SECRET_SPAN_BYTES, MAX_REDACTION_PATTERN_BYTES, REDACTED_MARKER},
+    redaction::{
+        MAX_CHUNKED_SECRET_SPAN_BYTES, MAX_REDACTION_PATTERN_BYTES, REDACTED_MARKER,
+        lossy::ScanSource,
+    },
 };
 
 /// Minimum credential value length for `Bearer` / `Basic` auth schemes.
@@ -128,16 +131,18 @@ pub(super) struct BuiltinRuleScan {
     pub(super) more_detected: bool,
 }
 
-struct RuleCollector {
+struct RuleCollector<'a> {
+    source: ScanSource<'a>,
     rules: Vec<LiteralRule>,
     max_rules: usize,
     more_detected: bool,
     fatal_error: Option<OtlpError>,
 }
 
-impl RuleCollector {
-    fn new(max_rules: usize) -> Self {
+impl<'a> RuleCollector<'a> {
+    const fn new(source: ScanSource<'a>, max_rules: usize) -> Self {
         Self {
+            source,
             rules: Vec::new(),
             max_rules,
             more_detected: false,
@@ -145,12 +150,21 @@ impl RuleCollector {
         }
     }
 
-    fn push_span(&mut self, span: &str) {
-        self.push_pair(span, REDACTED_MARKER);
+    fn push_span(&mut self, start: usize, end: usize) {
+        self.push_range(start, end, REDACTED_MARKER);
     }
 
-    fn push_pair(&mut self, pattern: &str, replacement: &str) {
-        if self.fatal_error.is_some() || pattern.is_empty() {
+    fn push_range(&mut self, start: usize, end: usize, replacement: &str) {
+        if self.fatal_error.is_some() || start >= end {
+            return;
+        }
+        let Some(pattern) = self.source.resolve_slice(start, end) else {
+            self.fatal_error = Some(OtlpError::RedactionFailed(
+                "failed to map detected secret span back to source bytes".to_owned(),
+            ));
+            return;
+        };
+        if pattern.is_empty() {
             return;
         }
         if pattern.len() > MAX_CHUNKED_SECRET_SPAN_BYTES {
@@ -161,39 +175,78 @@ impl RuleCollector {
             return;
         }
         if pattern.len() <= MAX_REDACTION_PATTERN_BYTES {
-            self.push_single_rule(pattern.as_bytes(), replacement.as_bytes());
+            self.push_single_rule(pattern, replacement.as_bytes());
             return;
         }
 
-        // Split oversized secret spans (such as 8192-bit PEM private keys) on valid UTF-8
-        // boundaries into bounded kernel rules.
+        self.push_chunked_rule(pattern, replacement.as_bytes());
+    }
+
+    fn push_chunked_rule(&mut self, pattern: &[u8], replacement: &[u8]) {
+        // Split oversized secret spans (such as 8192-bit PEM private keys) into bounded kernel
+        // rules, enforcing UTF-8 char boundaries when scrubbing UTF-8 strings.
+        let utf8_pattern = if self.source.requires_utf8_boundaries() {
+            let Ok(text) = std::str::from_utf8(pattern) else {
+                self.fatal_error = Some(OtlpError::RedactionFailed(
+                    "oversized UTF-8 secret span was not valid UTF-8".to_owned(),
+                ));
+                return;
+            };
+            Some(text)
+        } else {
+            None
+        };
+
+        let mut chunks: Vec<(&[u8], &[u8])> = Vec::new();
         let mut start: usize = 0;
-        let bytes = pattern.as_bytes();
-        while start < bytes.len() {
-            let remaining = bytes.len().saturating_sub(start);
+        while start < pattern.len() {
+            let remaining = pattern.len().saturating_sub(start);
             let mut end = if remaining <= MAX_REDACTION_PATTERN_BYTES {
-                bytes.len()
+                pattern.len()
             } else {
                 start.saturating_add(MAX_REDACTION_PATTERN_BYTES)
             };
-            while end > start && !pattern.is_char_boundary(end) {
-                end = end.saturating_sub(1);
+            if let Some(text) = utf8_pattern {
+                while end > start && !text.is_char_boundary(end) {
+                    end = end.saturating_sub(1);
+                }
+                if end == start {
+                    self.fatal_error = Some(OtlpError::RedactionFailed(
+                        "unable to split oversized secret span on a UTF-8 boundary".to_owned(),
+                    ));
+                    return;
+                }
             }
-            if end == start {
-                self.fatal_error = Some(OtlpError::RedactionFailed(
-                    "unable to split oversized secret span on a UTF-8 boundary".to_owned(),
-                ));
-                return;
-            }
-            if let Some(chunk) = bytes.get(start..end) {
-                let chunk_replacement = if start == 0 {
-                    replacement.as_bytes()
-                } else {
-                    b""
-                };
-                self.push_single_rule(chunk, chunk_replacement);
+            if let Some(chunk) = pattern.get(start..end) {
+                let chunk_replacement = if start == 0 { replacement } else { b"" };
+                chunks.push((chunk, chunk_replacement));
             }
             start = end;
+        }
+
+        // Keep chunked multi-rule spans atomic within a single pass so the opening header of an
+        // oversized secret (e.g. a PEM private key) is never stripped without its trailing chunks.
+        let mut new_unique_rules: usize = 0;
+        for (idx, &(chunk, _)) in chunks.iter().enumerate() {
+            if chunk.is_empty()
+                || self
+                    .rules
+                    .iter()
+                    .any(|existing| existing.pattern.as_slice() == chunk)
+                || chunks
+                    .get(..idx)
+                    .is_some_and(|prior| prior.iter().any(|&(seen, _)| seen == chunk))
+            {
+                continue;
+            }
+            new_unique_rules = new_unique_rules.saturating_add(1);
+        }
+        if self.rules.len().saturating_add(new_unique_rules) > self.max_rules {
+            self.more_detected = true;
+            return;
+        }
+        for (chunk, chunk_replacement) in chunks {
+            self.push_single_rule(chunk, chunk_replacement);
         }
     }
 
@@ -229,10 +282,25 @@ pub(super) fn extract_builtin_rules_str(
     input: &str,
     max_rules: usize,
 ) -> Result<BuiltinRuleScan, OtlpError> {
-    let mut collector = RuleCollector::new(max_rules);
+    let mut collector = RuleCollector::new(ScanSource::utf8(input), max_rules);
     scan_pem_private_keys(input, &mut collector);
     scan_url_userinfo(input, &mut collector);
     scan_text_tokens(input, &mut collector);
+    collector.finish()
+}
+
+pub(super) fn extract_builtin_rules_bytes(
+    input: &[u8],
+    max_rules: usize,
+) -> Result<BuiltinRuleScan, OtlpError> {
+    if let Ok(utf8_text) = std::str::from_utf8(input) {
+        return extract_builtin_rules_str(utf8_text, max_rules);
+    }
+    let (lossy, source) = ScanSource::from_raw_bytes(input);
+    let mut collector = RuleCollector::new(source, max_rules);
+    scan_pem_private_keys(&lossy, &mut collector);
+    scan_url_userinfo(&lossy, &mut collector);
+    scan_text_tokens(&lossy, &mut collector);
     collector.finish()
 }
 
@@ -312,7 +380,7 @@ fn ends_with_ansi_csi(prefix: &[u8]) -> bool {
         && prefix.get(idx.saturating_sub(2)) == Some(&0xc2)
 }
 
-fn scan_pem_private_keys(text: &str, collector: &mut RuleCollector) {
+fn scan_pem_private_keys(text: &str, collector: &mut RuleCollector<'_>) {
     const BEGIN_MARKER: &str = "-----BEGIN ";
     const END_DASHER: &str = "-----";
 
@@ -355,13 +423,14 @@ fn scan_pem_private_keys(text: &str, collector: &mut RuleCollector) {
             let total_len = body_start
                 .saturating_add(end_pos)
                 .saturating_add(expected_end.len());
-            if let Some(pem_slice) = from_begin.get(..total_len) {
-                collector.push_span(pem_slice);
+            let end_idx = begin_idx.saturating_add(total_len);
+            if from_begin.get(..total_len).is_some() {
+                collector.push_span(begin_idx, end_idx);
             }
-            pos = begin_idx.saturating_add(total_len);
+            pos = end_idx;
         } else {
             // Unterminated PEM private key block: fail closed through end of input.
-            collector.push_span(from_begin);
+            collector.push_span(begin_idx, text.len());
             break;
         }
     }
@@ -378,7 +447,7 @@ fn is_private_key_pem_label(label: &str) -> bool {
 
 /// Scan any RFC 3986 `scheme://userinfo@authority` URL and scrub both `user:pass@` and
 /// single-token `token@` credentials using `rfind('@')` so `@` inside passwords cannot leak.
-fn scan_url_userinfo(text: &str, collector: &mut RuleCollector) {
+fn scan_url_userinfo(text: &str, collector: &mut RuleCollector<'_>) {
     let bytes = text.as_bytes();
     let mut search_from: usize = 0;
 
@@ -459,9 +528,9 @@ fn scan_url_userinfo(text: &str, collector: &mut RuleCollector) {
                 .get(at_idx.saturating_add(1)..)
                 .unwrap_or_default();
             if !userinfo.is_empty() && !host_part.is_empty() && userinfo != REDACTED_MARKER {
-                let full_pattern = format!("{scheme_str}://{userinfo}@");
+                let end_idx = after_sep_idx.saturating_add(at_idx).saturating_add(1);
                 let replacement = format!("{scheme_str}://{REDACTED_MARKER}@");
-                collector.push_pair(&full_pattern, &replacement);
+                collector.push_range(scheme_start, end_idx, &replacement);
             }
         }
 
@@ -469,7 +538,7 @@ fn scan_url_userinfo(text: &str, collector: &mut RuleCollector) {
     }
 }
 
-fn scan_text_tokens(text: &str, collector: &mut RuleCollector) {
+fn scan_text_tokens(text: &str, collector: &mut RuleCollector<'_>) {
     let bytes = text.as_bytes();
     let mut pos: usize = 0;
 
@@ -489,11 +558,10 @@ fn scan_text_tokens(text: &str, collector: &mut RuleCollector) {
 
         if let Some((prefix_len, secret_len)) = match_sensitive_assignment(remaining, prev_byte) {
             let total_len = prefix_len.saturating_add(secret_len);
-            if let (Some(full_span), Some(prefix)) =
-                (remaining.get(..total_len), remaining.get(..prefix_len))
-            {
+            if let Some(prefix) = remaining.get(..prefix_len) {
+                let end_idx = pos.saturating_add(total_len);
                 let replacement = format!("{prefix}{REDACTED_MARKER}");
-                collector.push_pair(full_span, &replacement);
+                collector.push_range(pos, end_idx, &replacement);
             }
             pos = pos.saturating_add(total_len);
             continue;
@@ -502,27 +570,28 @@ fn scan_text_tokens(text: &str, collector: &mut RuleCollector) {
         if at_word_boundary {
             if let Some((prefix_len, secret_len)) = match_auth_scheme(remaining) {
                 let total_len = prefix_len.saturating_add(secret_len);
-                if let (Some(full_span), Some(prefix)) =
-                    (remaining.get(..total_len), remaining.get(..prefix_len))
-                {
+                if let Some(prefix) = remaining.get(..prefix_len) {
+                    let end_idx = pos.saturating_add(total_len);
                     let replacement = format!("{prefix}{REDACTED_MARKER}");
-                    collector.push_pair(full_span, &replacement);
+                    collector.push_range(pos, end_idx, &replacement);
                 }
                 pos = pos.saturating_add(total_len);
                 continue;
             }
             if let Some(secret_len) = match_known_secret_prefix(remaining) {
-                if let Some(span) = remaining.get(..secret_len) {
-                    collector.push_span(span);
+                let end_idx = pos.saturating_add(secret_len);
+                if remaining.get(..secret_len).is_some() {
+                    collector.push_span(pos, end_idx);
                 }
-                pos = pos.saturating_add(secret_len);
+                pos = end_idx;
                 continue;
             }
             if let Some(jwt_len) = match_jwt_token(remaining) {
-                if let Some(span) = remaining.get(..jwt_len) {
-                    collector.push_span(span);
+                let end_idx = pos.saturating_add(jwt_len);
+                if remaining.get(..jwt_len).is_some() {
+                    collector.push_span(pos, end_idx);
                 }
-                pos = pos.saturating_add(jwt_len);
+                pos = end_idx;
                 continue;
             }
         }
